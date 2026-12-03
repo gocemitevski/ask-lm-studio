@@ -3,6 +3,12 @@
 // DEFAULT: own menus ON so the extension works out of the box, even without
 // the enterprise policy. Uncheck Options > "Show Ask LM Studio in the
 // right-click menu" to show only the native Ask menu entry.
+
+// Queue contract shared with the sidebar (manifest loads shared/config.js
+// first). Keeping the prefix/cap/id here in one place prevents the two
+// contexts from silently disagreeing about where prompts are stored.
+const { PENDING_PREFIX, MAX_PENDING, pendingId } = LMStudioShared;
+
 async function shouldShowOwnMenus() {
   try {
     const { showOwnMenu } = await browser.storage.local.get("showOwnMenu");
@@ -66,20 +72,34 @@ if (browser.menus.onShown) {
   });
 }
 
+// One storage.session key per queued prompt. A single array needed a
+// read-modify-write on every consume, which could lose a prompt added by a
+// concurrent click; individual keys make consumption an exact remove().
+// storage.session is memory-only, so queued selection text/URLs are never
+// written to disk — Firefox clears it at shutdown, which also keeps data from
+// private browsing sessions out of persistent storage (Add-on Policies §6.3).
 async function enqueuePending(payload) {
-  // storage.session (memory-only) so queued selection text/URLs are never
-  // written to disk — Firefox clears it at shutdown, which also keeps data
-  // from private browsing sessions out of persistent storage (Add-on
-  // Policies §6.3).
   try {
-    const { pendingPrompts } = await browser.storage.session.get("pendingPrompts");
-    const queue = Array.isArray(pendingPrompts) ? pendingPrompts : [];
-    queue.push(payload);
-    // cap queue so rapid clicks don't grow storage unbounded
-    await browser.storage.session.set({ pendingPrompts: queue.slice(-5) });
-  } catch (_) {
-    try { await browser.storage.session.set({ pendingPrompts: [payload] }); } catch (_) {}
-  }
+    await browser.storage.session.set({ [PENDING_PREFIX + payload.id]: payload });
+    // Cap so rapid clicks don't grow storage unbounded (drop the oldest).
+    const all = (await browser.storage.session.get(null)) || {};
+    const queued = Object.entries(all)
+      .filter(([key, value]) => key.startsWith(PENDING_PREFIX) && value && typeof value === "object")
+      .map(([, value]) => value)
+      .sort((a, b) => (a.queuedAt || 0) - (b.queuedAt || 0));
+    const overflow = queued.slice(0, Math.max(0, queued.length - MAX_PENDING));
+    if (overflow.length) {
+      await browser.storage.session.remove(overflow.map((item) => PENDING_PREFIX + item.id));
+    }
+  } catch (_) {}
+}
+
+async function clearPending() {
+  try {
+    const all = (await browser.storage.session.get(null)) || {};
+    const keys = Object.keys(all).filter((key) => key.startsWith(PENDING_PREFIX));
+    if (keys.length) await browser.storage.session.remove(keys);
+  } catch (_) {}
 }
 
 browser.runtime.onInstalled.addListener(async () => {
@@ -88,6 +108,7 @@ browser.runtime.onInstalled.addListener(async () => {
   try {
     await browser.storage.local.remove(["pendingPrompts", "pendingPrompt"]);
   } catch (_) {}
+  await clearPending();
   // Note: no auto-open — native chatbot is primary UX (manifest open_at_install=false).
 });
 
@@ -96,6 +117,7 @@ browser.runtime.onStartup.addListener(async () => {
   try {
     await browser.storage.local.remove(["pendingPrompts", "pendingPrompt"]);
   } catch (_) {}
+  await clearPending();
 });
 
 // Toggle duplicate menus live from Options page
@@ -147,6 +169,8 @@ const menuListener = async (info, tab) => {
   // sidebar falls back to processing when it can't resolve its own window).
   const payload = {
     type: "ask-selection",
+    id: pendingId(),
+    queuedAt: Date.now(),
     mode: info.menuItemId || "ask-lmstudio",
     text: selection,
     // Find Image Source context: menus API fills these only for the matching
@@ -156,18 +180,23 @@ const menuListener = async (info, tab) => {
     imageSrc: clipImageSrc(info.srcUrl),
     linkUrl: info.linkUrl || null,
     pageUrl: info.pageUrl || tab?.url || null,
+    // Exact tab the menu was clicked on, so page prompts attach that page
+    // rather than whichever tab happens to be active when they run.
+    tabId: typeof tab?.id === "number" ? tab.id : null,
     windowId: typeof tab?.windowId === "number" ? tab.windowId : null,
   };
 
+  // Always queue: the sidebar consumes the entry (by id) when it handles the
+  // live message. If it isn't listening yet — or another window's sidebar
+  // receives the runtime message first and ignores it — the entry stays for
+  // the target window's init drain instead of being dropped.
+  await enqueuePending(payload);
   try {
     await browser.sidebarAction.open();
   } catch (_) {}
-  // small delay to let sidebar load
+  // small delay to let the sidebar start listening; the queue is the fallback
   setTimeout(() => {
-    browser.runtime.sendMessage(payload).catch(() => {
-      // sidebar not listening yet — queue for next open (drained in sidebar init)
-      enqueuePending(payload);
-    });
+    browser.runtime.sendMessage(payload).catch(() => {});
   }, 300);
 };
 

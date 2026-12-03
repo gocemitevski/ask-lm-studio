@@ -4,7 +4,15 @@
  * Depends on ../shared/config.js (LMStudioShared) loaded before this file.
  */
 
-const { DEFAULTS, parseTemperature, resolveBaseUrl, authHeaders } = LMStudioShared;
+const {
+  DEFAULTS,
+  parseTemperature,
+  resolveBaseUrl,
+  authHeaders,
+  PENDING_PREFIX,
+  MAX_PENDING,
+  pendingId,
+} = LMStudioShared;
 
 const MAX_HISTORY_MESSAGES = 40; // last N messages kept (prevents context overflow)
 const MAX_PAGE_CHARS = 12000;
@@ -12,11 +20,22 @@ const MAX_PAGE_CHARS = 12000;
 let settings = { ...DEFAULTS };
 let messages = []; // {role, content}
 let pageContext = ""; // attached page text
+let pageContextTabId = null; // tab the attached page was read from
+let pageContextUrl = ""; // URL the attached page was read from
 let aborter = null;
 let isStreaming = false;
 let generationId = 0; // guards isStreaming against abort races
 let modelsReady = false;
 let queuedPrompts = []; // prompts arriving before modelsReady
+
+// Context-menu prompts are queued by the background under one storage.session
+// key per prompt (PENDING_PREFIX + id) so the sidebar can claim exactly the
+// item it handled without a read-modify-write race with another window.
+const handledPromptIds = new Set(); // prompt ids already handled by this page
+let drainPromise = null; // in-flight drainPendingPrompts() run
+let drainWanted = false; // a drain was requested while a response was streaming
+let conversationEpoch = 0; // bumped by newChat; lets a drain stop cleanly
+let clearedAt = 0; // queuedAt cutoff: prompts queued before the last New chat
 
 const $ = (id) => document.getElementById(id);
 const chatEl = $("chat");
@@ -277,6 +296,27 @@ function trimHistory() {
   }
 }
 
+// Some chat templates (Mistral's, for one) raise unless roles alternate
+// user/assistant. A failed or stopped turn leaves two user messages in a row,
+// and a clear during streaming used to leave an assistant first — either makes
+// every later request fail with "roles must alternate". Repair the sequence
+// just before sending: merge consecutive same-role turns (keeping all text)
+// and drop leading non-user turns. The visible history is left untouched.
+function normalizeTurnsForRequest(turns) {
+  const out = [];
+  for (const m of turns) {
+    if (!m || !m.content) continue;
+    const prev = out[out.length - 1];
+    if (prev && prev.role === m.role) {
+      prev.content = `${prev.content}\n\n${m.content}`;
+    } else {
+      out.push({ role: m.role, content: m.content });
+    }
+  }
+  while (out.length > 0 && out[0].role !== "user") out.shift();
+  return out;
+}
+
 // NOTE: offline / no-model / invalid-URL states only set the *dropdown* value
 // to "" (which blocks sending). The stored model preference is deliberately
 // kept so a transient offline blip doesn't reset the user's choice on reconnect.
@@ -297,13 +337,27 @@ function setModelOptions(entries, selected = "") {
 async function fetchModels() {
   const myGeneration = ++fetchGeneration;
   modelsReady = false;
-  // Only the latest run may declare "ready": a superseded run finishing late
-  // must not mark a half-rebuilt dropdown as usable (or flush queued prompts
-  // against it).
+  // Only the latest run may declare "ready" or touch the UI: a superseded run
+  // finishing late must not mark a half-rebuilt dropdown as usable, overwrite
+  // the newer model list/status, or flush queued prompts against it.
+  const isCurrent = () => myGeneration === fetchGeneration;
   const finishFetch = () => {
-    if (myGeneration !== fetchGeneration) return;
+    if (!isCurrent()) return;
     modelsReady = true;
-    flushQueuedPrompts();
+    // Serialize: let prompts queued while connecting send first, then deliver
+    // requests that were held while the server was unavailable (if it is now
+    // usable). Awaiting keeps hold of the ordering; errors are already handled
+    // inside both functions.
+    void (async () => {
+      try {
+        await flushQueuedPrompts();
+      } catch (e) {
+        console.warn("flushQueuedPrompts failed", e);
+      }
+      // Requested rather than awaited: if a response is currently streaming,
+      // requestDrain defers until it ends instead of aborting it.
+      if (isCurrent()) requestDrain();
+    })();
   };
   const resolved = resolveBaseUrl(settings.baseUrl);
   const base = resolved.base;
@@ -316,6 +370,7 @@ async function fetchModels() {
   setStatus("warn", "Checking LM Studio at ", { code: base }, "…");
   try {
     const res = await fetch(`${base}/models`, { cache: "no-store", headers: authHeaders(settings.apiToken) });
+    if (!isCurrent()) return;
     // 401 = the server is up and answered, but "Require Authentication" is
     // on (or the token is wrong) — never report that as unreachable.
     if (res.status === 401) {
@@ -323,16 +378,15 @@ async function fetchModels() {
       // from "offline" — same pattern the offline/no-model states use.
       setModelOptions([["", "auth required"]]);
       setStatus("err", "LM Studio asked for authentication (HTTP 401) — check the API token in Options, or turn off “Require Authentication” in LM Studio.", { help: false });
-      finishFetch();
       return;
     }
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const data = await res.json();
+    if (!isCurrent()) return;
     const models = (data.data || []).map((m) => m.id).filter(Boolean);
     if (models.length === 0) {
       setModelOptions([["", "No model loaded — load one in LM Studio"]]);
       setStatus("warn", "Connected, but no model is loaded — load one, then ··· → Reload LM Studio.");
-      finishFetch();
       return;
     }
     // keep saved model if present
@@ -347,9 +401,11 @@ async function fetchModels() {
       // model may simply not be loaded in LM Studio this session (see NOTE).
       settings.model = models[0];
       await browser.storage.local.set({ model: settings.model });
+      if (!isCurrent()) return;
     }
     setStatus("ok", "Connected to LM Studio — ", { code: modelSelect.value });
   } catch (e) {
+    if (!isCurrent()) return;
     console.warn("LM Studio fetchModels failed", e);
     // value must stay falsy so sendChat blocks instead of sending model:"offline"
     setModelOptions([["", "offline"]]);
@@ -378,17 +434,25 @@ function queuePrompt(text) {
 
 async function flushQueuedPrompts() {
   if (!modelsReady || queuedPrompts.length === 0) return;
+  const epoch = conversationEpoch;
   const items = queuedPrompts.splice(0, queuedPrompts.length);
   const unsent = [];
   // Serialize: awaiting avoids abort races sharing aborter/generationId/messages.
   for (const p of items) {
+    if (epoch !== conversationEpoch) return; // New chat: drop the rest
     if (!p) continue;
     // Sendable check mirrors sendChat's guards — calling it while offline /
     // no-model / auth-required would only emit a misleading system message
     // and drop the text.
-    if (resolveBaseUrl(settings.baseUrl).ok && modelSelect.value) await sendChat(p);
-    else unsent.push(p);
+    // The fetch pipeline requests the drain once after this loop; suppressing
+    // per-message requests keeps a drain from interleaving with the queue.
+    if (resolveBaseUrl(settings.baseUrl).ok && modelSelect.value) {
+      await sendChat(p, { suppressDrainRequest: true });
+    } else {
+      unsent.push(p);
+    }
   }
+  if (epoch !== conversationEpoch) return; // cleared during the last send
   if (unsent.length) {
     // Still can't send (offline / no model / auth required): give the text
     // back instead of losing it — it was never shown as a message bubble.
@@ -411,23 +475,25 @@ async function flushQueuedPrompts() {
 // dependency can turn into a TDZ ReferenceError.
 const quoteLines = (s) => s.split("\n").map((l) => "> " + l).join("\n");
 
-async function sendChat(userText) {
+// Returns true when a context-menu request hit a retryable failure (unreachable
+// or authentication) before producing any answer, so the caller can re-queue it.
+async function sendChat(userText, { revertOnRetryableFailure = false, suppressDrainRequest = false } = {}) {
   if (!modelsReady) {
     // Duplicate of the prompt we just queued: drop it (the first press
     // already queued it and showed the "queued" notice).
     if (queuedPrompts[queuedPrompts.length - 1] === userText) {
       inputEl.value = "";
-      return;
+      return false;
     }
     queuePrompt(userText);
     addMsg("system", "Still connecting to LM Studio — message queued and will send automatically.");
     inputEl.value = "";
-    return;
+    return false;
   }
   const resolved = resolveBaseUrl(settings.baseUrl);
   if (!resolved.ok) {
     addMsg("system", `Invalid Base URL — ${resolved.error}`);
-    return;
+    return true; // retryable once the Base URL is fixed and the sidebar reconnects
   }
   const base = resolved.base;
   // Use only the live dropdown value — never fall back to a stale saved model
@@ -443,7 +509,7 @@ async function sendChat(userText) {
           ? "Can't reach LM Studio — start the server, then ··· → Reload LM Studio and resend."
           : "No model selected — load one in LM Studio, then ··· → Reload LM Studio."
     );
-    return;
+    return true; // retryable once a model is loaded and the sidebar reconnects
   }
 
   const fullMessages = [];
@@ -469,8 +535,11 @@ async function sendChat(userText) {
   }
   if (systemParts.length) fullMessages.push({ role: "system", content: systemParts.join("\n\n") });
   trimHistory();
-  for (const m of messages) fullMessages.push(m);
-  fullMessages.push({ role: "user", content: userText });
+  // Repair role alternation for the wire (see normalizeTurnsForRequest) so a
+  // previously failed/stopped turn can't make this request fail the template.
+  for (const m of normalizeTurnsForRequest([...messages, { role: "user", content: userText }])) {
+    fullMessages.push(m);
+  }
 
   // UI (optimistic).
   addMsg("user", userText);
@@ -527,6 +596,12 @@ async function sendChat(userText) {
         throw new Error(typeof data.error === "string" ? data.error : data.error.message || JSON.stringify(data.error));
       }
       const text = data.choices?.[0]?.message?.content || "(empty response)";
+      if (!isMine()) {
+        // Cleared/replaced while the response was parsed: never touch history,
+        // but don't leave the old bubble stuck on the typing dots either.
+        if (assistantNode.isConnected) updateBubble(assistantNode, text);
+        return;
+      }
       updateBubble(assistantNode, text);
       messages.push({ role: "assistant", content: text });
       trimHistory();
@@ -609,6 +684,12 @@ async function sendChat(userText) {
     } finally {
       try { reader.releaseLock(); } catch (_) {}
     }
+    if (!isMine()) {
+      // Cleared/replaced while the stream finished: no history write, but show
+      // the stopped marker on the old bubble if it is still on screen.
+      if (assistantNode.isConnected) updateBubble(assistantNode, `${acc}\n[stopped]`);
+      return;
+    }
     const finalText =
       acc ||
       (streamError
@@ -620,31 +701,47 @@ async function sendChat(userText) {
   } catch (e) {
     if (e.name === "AbortError") {
       // Intentionally keep the optimistic user message: user stopped the
-      // assistant but their question stands for the next turn. Serialization
-      // (awaited queue) prevents concurrent-send races from duplicating it.
+      // assistant but their question stands for the next turn.
       const partial = assistantNode.dataset.raw || "";
-      if (partial.trim()) {
+      // Only the generation that still owns the conversation may append to
+      // shared history. If a newer send or a clear superseded this one, the
+      // partial would be inserted after the new user turn — or resurrect a
+      // cleared chat — so it is display-only here.
+      if (isMine() && partial.trim()) {
         // The model already produced this text — keep it in context too, so
         // the next turn knows what it said before the stop.
         messages.push({ role: "assistant", content: partial });
         trimHistory();
       }
-      updateBubble(assistantNode, `${partial}\n[stopped]`);
-      return;
+      if (assistantNode.isConnected) updateBubble(assistantNode, `${partial}\n[stopped]`);
+      return false;
     }
     console.warn(e);
     // Keep the user's message in context (same as the stop path): the turn
     // visibly failed with an error bubble, but a follow-up must not lose the
-    // question it refers to. A manual resend simply appends a second copy.
+    // question it refers to. The next request merges consecutive user turns
+    // (normalizeTurnsForRequest), so this can't break strict templates.
     // Firefox reports fetch failures as "NetworkError when attempting to
     // fetch resource." — too cryptic to show; HTTP / LM Studio errors are
     // already meaningful and worth showing verbatim. The troubleshooting
     // steps come from setStatus (visible above the chat).
+    const partial = assistantNode.dataset.raw || "";
     const unreachable = e.name === "TypeError" || /^NetworkError\b/.test(e.message);
-    updateBubble(
-      assistantNode,
-      unreachable ? "Couldn't reach LM Studio — see the steps above." : `Error: ${e.message}`
-    );
+    if (assistantNode.isConnected) {
+      updateBubble(
+        assistantNode,
+        unreachable ? "Couldn't reach LM Studio — see the steps above." : `Error: ${e.message}`
+      );
+    }
+    if (!isMine()) return false; // superseded: don't overwrite the global status
+    // A connection/auth failure before any output is retryable: the caller can
+    // re-queue the context-menu request. Remove this turn from history first so
+    // the retry doesn't duplicate it (the visible user bubble stays).
+    const retryable = !partial.trim() && (unreachable || !!e.authRequired);
+    if (retryable && revertOnRetryableFailure) {
+      const last = messages[messages.length - 1];
+      if (last && last.role === "user") messages.pop();
+    }
     setStatus(
       "err",
       e.authRequired
@@ -655,9 +752,16 @@ async function sendChat(userText) {
       // The server/CORS checklist doesn't help with an auth problem.
       { help: !e.authRequired }
     );
+    return retryable;
   } finally {
     // Avoid clobbering a newer generation started while we were awaiting.
-    if (isMine()) setStreaming(false);
+    if (isMine()) {
+      setStreaming(false);
+      // A reconnect drain was requested while this response was streaming;
+      // now that the stream is done, deliver the held prompts. The flush loop
+      // suppresses this so the fetch pipeline can drain once, after the loop.
+      if (drainWanted && !suppressDrainRequest) requestDrain();
+    }
   }
 }
 
@@ -667,10 +771,37 @@ function isScriptableUrl(url) {
   return /^https?:\/\//i.test(url || "");
 }
 
-// Attach current page text
-async function attachPage() {
+// Same document comparison, ignoring the hash. The context-menu page action
+// forces a fresh extraction, so this is primarily the post-attach "did the page
+// navigate while we were reading it?" guard (and the fallback identity check
+// for older payloads without a tabId). Hash-routed SPAs therefore never rely
+// on this equality to reuse old text.
+function samePageUrl(a, b) {
+  if (!a || !b) return false;
   try {
-    const [tab] = await browser.tabs.query({ active: true, currentWindow: true });
+    const ua = new URL(a);
+    const ub = new URL(b);
+    return ua.origin === ub.origin && ua.pathname === ub.pathname && ua.search === ub.search;
+  } catch (_) {
+    return a === b;
+  }
+}
+
+// Attach page text. tabId is the tab the context menu was clicked on (sent by
+// the background); without it (Attach page button / older payloads) the
+// current tab is used.
+async function attachPage(tabId = null) {
+  try {
+    let tab;
+    if (typeof tabId === "number") {
+      try {
+        tab = await browser.tabs.get(tabId);
+      } catch (_) {
+        throw new Error("the page you clicked is no longer open");
+      }
+    } else {
+      [tab] = await browser.tabs.query({ active: true, currentWindow: true });
+    }
     if (!tab?.id) throw new Error("no active tab");
     if (!isScriptableUrl(tab.url)) {
       throw new Error(`cannot access ${tab.url?.slice(0, 60) || "this page"} (try a normal http/https page)`);
@@ -734,10 +865,14 @@ async function attachPage() {
     const r = results?.[0]?.result;
     if (!r?.text) throw new Error("could not extract page text");
     pageContext = `Title: ${r.title}\nURL: ${r.url}\n\n${r.text}`;
+    pageContextTabId = typeof tab.id === "number" ? tab.id : null;
+    pageContextUrl = r.url || tab.url || "";
     setAttachedUI(true, r.title, Math.round(r.text.length / 1024));
     addMsg("system", `Attached page: ${r.title}\nYou can now ask to summarize, explain, quiz, proofread, etc.`);
+    return true;
   } catch (e) {
     addMsg("system", `Couldn't attach page: ${e.message}`);
+    return false;
   }
 }
 
@@ -854,12 +989,27 @@ function formatPromptForMode(mode, text) {
   }
 }
 
-// Attach the current page (if needed) and send a page prompt over it.
-async function sendPagePrompt(mode) {
+// Attach the page (if needed) and send a page prompt over it. The context-menu
+// "Summarize Page" action passes forceAttach: it is an explicit request for the
+// page that was clicked, so re-extract it instead of trusting a cached copy
+// (URL equality cannot detect SPA/hash-route content changes). Quick-prompt
+// chips keep reusing the attached page, which is what "the attached page"
+// means. Returns sendChat's retryable-failure flag for the caller.
+async function sendPagePrompt(mode, tabId = null, pageUrl = "", { forceAttach = false, retryOnFailure = false } = {}) {
   const prompt = pagePromptFor(mode);
-  if (!prompt) return; // unknown mode: no instruction to attach the page to
-  if (!pageContext) await attachPage();
-  if (pageContext) await sendChat(wrapPrompt(prompt, pageContext, "page"));
+  if (!prompt) return false; // unknown mode: no instruction to attach the page to
+  const needsAttach =
+    forceAttach ||
+    !pageContext ||
+    (typeof tabId === "number" && tabId !== pageContextTabId) ||
+    (!!pageUrl && !!pageContextUrl && !samePageUrl(pageUrl, pageContextUrl));
+  if (needsAttach && !(await attachPage(tabId))) return false; // never send a stale page
+  if (!pageContext) return false;
+  if (pageUrl && pageContextUrl && !samePageUrl(pageUrl, pageContextUrl)) {
+    addMsg("system", "The page changed before it could be read — right-click the page again.");
+    return false;
+  }
+  return sendChat(wrapPrompt(prompt, pageContext, "page"), { revertOnRetryableFailure: retryOnFailure });
 }
 
 // Events
@@ -956,14 +1106,25 @@ modelSelect.addEventListener("change", async () => {
 });
 
 function newChat() {
+  const cutoff = Date.now();
+  // Pending right-click prompts belong to the conversation being cleared:
+  // stop an in-flight drain and remove this window's queued items. Items
+  // queued after `cutoff` (a new click racing this cleanup) are kept.
+  clearedAt = cutoff;
+  conversationEpoch++;
+  drainWanted = false;
   aborter?.abort();
-  generationId++; // invalidate in-flight finally blocks
+  generationId++; // invalidate in-flight history writes (abort/success paths)
   setStreaming(false);
+  queuedPrompts = [];
   messages = [];
   pageContext = "";
+  pageContextTabId = null;
+  pageContextUrl = "";
   setAttachedUI(false);
   chatEl.innerHTML = "";
   addMsg("system", "Conversation cleared.");
+  void clearPendingForWindow(cutoff);
 }
 
 document.getElementById("clearChat").addEventListener("click", newChat);
@@ -971,6 +1132,8 @@ document.getElementById("clearChat").addEventListener("click", newChat);
 document.getElementById("attachPage").addEventListener("click", () => {
   if (pageContext) {
     pageContext = "";
+    pageContextTabId = null;
+    pageContextUrl = "";
     setAttachedUI(false);
     addMsg("system", "Page detached.");
   } else {
@@ -1005,24 +1168,240 @@ function imageSourceDigest(item) {
   return lines.join("\n");
 }
 
+// A prompt id is claimed once per sidebar page, so the live message and the
+// init drain can both see the same storage item without answering twice.
+function claimPrompt(item) {
+  const id = item && typeof item === "object" ? item.id : "";
+  if (!id) return true; // legacy items have no id: nothing to dedupe
+  if (handledPromptIds.has(id)) return false;
+  handledPromptIds.add(id);
+  return true;
+}
+
+async function consumePending(id) {
+  if (!id) return;
+  try { await browser.storage.session.remove(PENDING_PREFIX + id); } catch (_) {}
+}
+
+function canSendNow() {
+  // modelsReady too: during a reload the dropdown still holds the previous
+  // model, but sendChat would only queue (and, if the reload fails, restore a
+  // wrapped prompt to the composer). Holding instead keeps the payload intact.
+  return modelsReady && resolveBaseUrl(settings.baseUrl).ok && !!modelSelect.value;
+}
+
+// Deliver held prompts after a reconnect, but never interrupt a response that
+// is currently streaming. If one is, defer until sendChat's finally calls back.
+function requestDrain() {
+  if (isStreaming) {
+    drainWanted = true;
+    return;
+  }
+  if (!canSendNow()) return;
+  drainWanted = false;
+  void drainPendingPrompts();
+}
+
+// Hold a request that can't be sent yet in the same per-prompt store the
+// background uses; drainPendingPrompts() delivers it after a reconnect.
+// Returns "queued", "restored" (legacy pre-formatted strings have no payload
+// to retry, so they go back in the composer), or "failed".
+async function holdPrompt(item) {
+  if (!item) return "failed";
+  if (typeof item === "string") {
+    // Legacy pre-formatted prompts have no timestamp; any live copy after a
+    // New chat predates it.
+    if (clearedAt > 0) return "canceled";
+    inputEl.value = inputEl.value ? `${inputEl.value}\n${item}` : item;
+    return "restored";
+  }
+  // New chat may have landed after the request was claimed (delayed live
+  // message or a retryable failure): never re-queue a canceled request.
+  if (clearedAt > 0 && (item.queuedAt || 0) <= clearedAt) return "canceled";
+  // Always a fresh id: the original copy was already claimed (handled live or
+  // drained), and claimPrompt() must not skip this retry when it comes back.
+  // Keep the original queuedAt so New chat can still cancel a request that was
+  // clicked before it (see clearedAt). A legacy item converted with queuedAt 0
+  // must stay 0, so use ?? rather than ||.
+  const held = { ...item, id: pendingId(), queuedAt: item.queuedAt ?? Date.now() };
+  try {
+    await browser.storage.session.set({ [PENDING_PREFIX + held.id]: held });
+    const all = (await browser.storage.session.get(null)) || {};
+    const queued = Object.entries(all)
+      .filter(([key, value]) => key.startsWith(PENDING_PREFIX) && value && typeof value === "object")
+      .map(([, value]) => value)
+      .sort((a, b) => (a.queuedAt || 0) - (b.queuedAt || 0));
+    const overflow = queued.slice(0, Math.max(0, queued.length - MAX_PENDING));
+    if (overflow.length) {
+      await browser.storage.session.remove(overflow.map((value) => PENDING_PREFIX + value.id));
+    }
+    return "queued";
+  } catch (_) {
+    return "failed";
+  }
+}
+
+async function holdForLater(item) {
+  const state = await holdPrompt(item);
+  if (state === "canceled") return; // New chat already discarded this request
+  addMsg(
+    "system",
+    state === "queued"
+      ? "LM Studio isn't ready — this request is queued and will send after you reconnect (··· → Reload LM Studio)."
+      : state === "restored"
+        ? "LM Studio isn't ready — the message was restored to the input box."
+        : "LM Studio isn't ready — try again once it is connected."
+  );
+}
+
+// New chat: cancel pending context-menu prompts for this window. Items queued
+// after the cutoff (a new right-click racing this cleanup) are left alone.
+async function clearPendingForWindow(cutoff) {
+  try {
+    const all = (await browser.storage.session.get(null)) || {};
+    const keys = [];
+    for (const [key, value] of Object.entries(all)) {
+      if (!key.startsWith(PENDING_PREFIX) || !value || typeof value !== "object") continue;
+      if (!(await isForThisWindow(value))) continue;
+      if (cutoff > 0 && (value.queuedAt || 0) > cutoff) continue;
+      keys.push(key);
+    }
+    if (keys.length) await browser.storage.session.remove(keys);
+    // Keep other windows' legacy entries; this window's predate New chat.
+    const legacy = [];
+    if (Array.isArray(all.pendingPrompts)) legacy.push(...all.pendingPrompts);
+    if (all.pendingPrompt) legacy.push(all.pendingPrompt);
+    if (legacy.length > 0) {
+      const others = [];
+      for (const item of legacy) if (!(await isForThisWindow(item))) others.push(item);
+      if (others.length) await browser.storage.session.set({ pendingPrompts: others });
+      else await browser.storage.session.remove("pendingPrompts");
+      await browser.storage.session.remove("pendingPrompt");
+    }
+  } catch (_) {}
+}
+
+// Deliver background-queued prompts for this window. The per-key store means
+// an item is never lost just because another window's sidebar swallowed the
+// live runtime message, and claiming prevents a live/drain double answer.
+function drainPendingPrompts() {
+  if (drainPromise) return drainPromise;
+  const epoch = conversationEpoch;
+  const cutoff = clearedAt;
+  drainPromise = (async () => {
+    try {
+      const all = (await browser.storage.session.get(null)) || {};
+      const queued = Object.entries(all)
+        .filter(([key, value]) => key.startsWith(PENDING_PREFIX) && value && typeof value === "object")
+        .map(([, value]) => value)
+        .sort((a, b) => (a.queuedAt || 0) - (b.queuedAt || 0));
+      const mine = [];
+      for (const item of queued) {
+        if (!(await isForThisWindow(item))) continue; // leave it for its own window
+        // Queued before the last New chat: canceled, so drop the stale copy.
+        if (cutoff > 0 && (item.queuedAt || 0) <= cutoff) {
+          await consumePending(item.id);
+          continue;
+        }
+        if (!claimPrompt(item)) {
+          // Already handled live in this page; drop the leftover copy.
+          await consumePending(item.id);
+          continue;
+        }
+        mine.push(item);
+      }
+      // Back-compat for the pre-per-key array/single-slot queue. Convert this
+      // window's entries to the normal per-key format first (one set call), so
+      // the claim/consume/cap path handles them and no item is deleted before
+      // a successful dispatch.
+      const legacy = [];
+      if (Array.isArray(all.pendingPrompts)) legacy.push(...all.pendingPrompts);
+      if (all.pendingPrompt) legacy.push(all.pendingPrompt);
+      const legacyMine = [];
+      const legacyOthers = [];
+      for (const item of legacy) {
+        if (await isForThisWindow(item)) {
+          if (cutoff > 0) continue; // predates the last New chat
+          legacyMine.push(item);
+        } else {
+          legacyOthers.push(item);
+        }
+      }
+      if (legacy.length > 0) {
+        const converted = [];
+        for (const item of legacyMine) {
+          const held = item && typeof item === "object"
+            ? { ...item }
+            : { type: "ask-selection", text: String(item ?? "") };
+          held.id = held.id || pendingId();
+          held.queuedAt = held.queuedAt ?? 0;
+          converted.push(held);
+        }
+        if (converted.length) {
+          const patch = {};
+          for (const held of converted) patch[PENDING_PREFIX + held.id] = held;
+          await browser.storage.session.set(patch);
+        }
+        // Remove the legacy keys only after the conversion write succeeded.
+        if (legacyOthers.length > 0) await browser.storage.session.set({ pendingPrompts: legacyOthers });
+        else await browser.storage.session.remove("pendingPrompts");
+        await browser.storage.session.remove("pendingPrompt");
+        mine.push(...converted);
+      }
+      for (const item of mine.slice(-MAX_PENDING)) {
+        if (epoch !== conversationEpoch) break; // New chat/replacement canceled the drain
+        if (item && typeof item === "object") await consumePending(item.id);
+        // Re-check after the awaits above: a New chat can land while the key
+        // is being removed, and then this item must not be sent.
+        if (epoch !== conversationEpoch) break;
+        await dispatchAskItem(item);
+      }
+    } catch (e) {
+      console.warn("pendingPrompts failed", e);
+    } finally {
+      drainPromise = null;
+      // If New chat landed mid-drain, the conversion/hold code above may have
+      // written old items after that clear ran; remove them now. The cutoff
+      // keeps prompts clicked after New chat.
+      if (epoch !== conversationEpoch) void clearPendingForWindow(clearedAt);
+    }
+  })();
+  return drainPromise;
+}
+
 // Shared handling for context-menu/queued prompts: either a pre-formatted
 // string or a {mode, text} payload. Used by the live onMessage listener and
-// by the pendingPrompts drain in init, so the rules live in exactly one place.
+// by drainPendingPrompts, so the rules live in exactly one place.
 async function dispatchAskItem(item) {
   if (typeof item === "string") {
-    if (item.trim()) await sendChat(item.slice(0, 8000));
+    if (!item.trim()) return;
+    if (!canSendNow()) return holdForLater(item);
+    if (await sendChat(item.slice(0, 8000), { revertOnRetryableFailure: true })) {
+      return holdForLater(item);
+    }
     return;
   }
   if (item?.type !== "ask-selection") return;
   // Back-compat: older background sent {text: <already-formatted prompt>};
   // current background sends {mode, text: raw selection}.
   if (!item.mode) {
-    if (item.text) await sendChat(item.text.slice(0, 8000));
+    if (!item.text) return;
+    if (!canSendNow()) return holdForLater(item);
+    if (await sendChat(item.text.slice(0, 8000), { revertOnRetryableFailure: true })) {
+      return holdForLater(item);
+    }
     return;
   }
   if (item.mode === "ask-summarize-page") {
-    // Native "Summarize Page" menu item: attach current page, then prompt.
-    await sendPagePrompt("ask-summarize");
+    // Native "Summarize Page" menu item: read the page that was clicked now,
+    // even if another page is attached or this page reused the same URL.
+    if (!canSendNow()) return holdForLater(item);
+    if (await sendPagePrompt("ask-summarize", item.tabId, item.pageUrl, {
+      forceAttach: true,
+      retryOnFailure: true,
+    })) {
+      return holdForLater(item);
+    }
     return;
   }
   if (item.mode === "ask-imagesource") {
@@ -1034,7 +1413,12 @@ async function dispatchAskItem(item) {
       addMsg("system", "Tip: right-click directly on an image → Ask LM Studio → Find Image Source.");
       return;
     }
-    await sendChat(wrapPrompt(IMAGE_SOURCE_PROMPT, imageSourceDigest(item)));
+    if (!canSendNow()) return holdForLater(item);
+    if (await sendChat(wrapPrompt(IMAGE_SOURCE_PROMPT, imageSourceDigest(item)), {
+      revertOnRetryableFailure: true,
+    })) {
+      return holdForLater(item);
+    }
     return;
   }
   if (item.mode === "ask-lmstudio" && !(item.text || "").trim()) {
@@ -1044,13 +1428,25 @@ async function dispatchAskItem(item) {
     return;
   }
   const prompt = formatPromptForMode(item.mode, item.text);
-  if (prompt) await sendChat(prompt);
+  if (!prompt) return;
+  if (!canSendNow()) return holdForLater(item);
+  if (await sendChat(prompt, { revertOnRetryableFailure: true })) {
+    return holdForLater(item);
+  }
 }
 
 browser.runtime.onMessage.addListener((msg) => {
   if (msg?.type === "ask-selection") {
     void (async () => {
-      if (await isForThisWindow(msg)) await dispatchAskItem(msg);
+      if (!(await isForThisWindow(msg))) return;
+      // A prompt clicked before the latest New chat is canceled, even if its
+      // runtime message arrives after the clear.
+      if (clearedAt > 0 && typeof msg.queuedAt === "number" && msg.queuedAt <= clearedAt) return;
+      if (!claimPrompt(msg)) return;
+      await consumePending(msg.id);
+      // New chat may have happened while the storage key was being removed.
+      if (clearedAt > 0 && typeof msg.queuedAt === "number" && msg.queuedAt <= clearedAt) return;
+      await dispatchAskItem(msg);
     })();
   }
   if (msg?.type === "settings-changed") {
@@ -1062,32 +1458,11 @@ browser.runtime.onMessage.addListener((msg) => {
   await loadSettings();
   await refreshShortcutCheckbox();
   addMsg("system", "Welcome to Ask LM Studio. Load a model in LM Studio, then chat below — use Attach page plus the quick prompts for whole-page questions. Everything runs on your machine; no data leaves it unless you set a custom Base URL.");
+  // fetchModels() consumes background-queued context-menu prompts for this
+  // window after a successful connection (see finishFetch): prompts queued
+  // while the sidebar was loading are sent then, and if the server is down
+  // they stay in storage.session for the next successful Reload. Session
+  // storage is memory-only, so queued selection text never touches disk and
+  // private-window prompts aren't retained across sessions (Policies §6.3).
   await fetchModels();
-  // Consume any prompts queued while sidebar was opening (background pendingPrompts queue).
-  try {
-    // storage.session (memory-only) matches the background queue — queued
-    // selection text never touches disk, so private-window prompts aren't
-    // retained across sessions (Add-on Policies §6.3).
-    const { pendingPrompts, pendingPrompt } = await browser.storage.session.get(["pendingPrompts", "pendingPrompt"]);
-    const queue = [];
-    if (Array.isArray(pendingPrompts)) queue.push(...pendingPrompts);
-    // Back-compat single-slot
-    if (pendingPrompt) queue.push(pendingPrompt);
-    if (queue.length > 0) {
-      // Take only this window's prompts; leave other windows' queued items
-      // in storage for their own sidebar to drain.
-      const mine = [];
-      const others = [];
-      for (const item of queue) {
-        (await isForThisWindow(item) ? mine : others).push(item);
-      }
-      if (others.length) await browser.storage.session.set({ pendingPrompts: others });
-      else await browser.storage.session.remove(["pendingPrompts", "pendingPrompt"]);
-      for (const item of mine.slice(-5)) {
-        await dispatchAskItem(item);
-      }
-    }
-  } catch (e) {
-    console.warn("pendingPrompts failed", e);
-  }
 })();

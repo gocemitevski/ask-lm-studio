@@ -43,7 +43,7 @@
     "open_in_tab": false
   },
   "background": {
-    "scripts": ["background/background.js"]
+    "scripts": ["shared/config.js", "background/background.js"]
   },
   "browser_specific_settings": {
     "gecko": {

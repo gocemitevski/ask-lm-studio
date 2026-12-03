@@ -1,4 +1,4 @@
-/* Shared defaults + validation (loaded by sidebar and options pages). */
+/* Shared defaults + validation (loaded by sidebar, options, and background). */
 var LMStudioShared = (() => {
   const DEFAULTS = {
     baseUrl: "http://localhost:1234/v1",
@@ -46,5 +46,25 @@ var LMStudioShared = (() => {
     return t ? { Authorization: `Bearer ${t}` } : {};
   }
 
-  return { DEFAULTS, normalizeBase, parseTemperature, isValidHttpUrl, resolveBaseUrl, authHeaders };
+  // Context-menu prompts queued while the sidebar isn't listening. The
+  // background writes one storage.session key per prompt; the sidebar claims,
+  // consumes, and retries them. Both contexts must agree on this contract, so
+  // it lives here instead of being duplicated in each file.
+  const PENDING_PREFIX = "pendingAsk:";
+  const MAX_PENDING = 5;
+  function pendingId() {
+    return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+  }
+
+  return {
+    DEFAULTS,
+    normalizeBase,
+    parseTemperature,
+    isValidHttpUrl,
+    resolveBaseUrl,
+    authHeaders,
+    PENDING_PREFIX,
+    MAX_PENDING,
+    pendingId,
+  };
 })();
