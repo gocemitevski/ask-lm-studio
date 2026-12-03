@@ -186,14 +186,16 @@ const menuListener = async (info, tab) => {
     windowId: typeof tab?.windowId === "number" ? tab.windowId : null,
   };
 
+  // sidebarAction.open() must be called from inside the user-action handler;
+  // awaiting storage first loses that context and Firefox silently rejects the
+  // open. Start it synchronously, then queue while it opens.
+  const openPromise = browser.sidebarAction.open().catch(() => {});
   // Always queue: the sidebar consumes the entry (by id) when it handles the
   // live message. If it isn't listening yet — or another window's sidebar
   // receives the runtime message first and ignores it — the entry stays for
   // the target window's init drain instead of being dropped.
   await enqueuePending(payload);
-  try {
-    await browser.sidebarAction.open();
-  } catch (_) {}
+  await openPromise;
   // small delay to let the sidebar start listening; the queue is the fallback
   setTimeout(() => {
     browser.runtime.sendMessage(payload).catch(() => {});
