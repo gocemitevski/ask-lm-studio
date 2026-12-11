@@ -78,8 +78,14 @@ document.getElementById("test").addEventListener("click", async () => {
     }
     if (!r.ok) throw new Error(`HTTP ${r.status}`);
     const j = await r.json();
-    const n = (j.data || []).length;
-    st.textContent = `OK — found ${n} model(s): ${(j.data || []).map(m=>m.id).join(", ") || "none loaded"}`;
+    const error = j && j.error ? (typeof j.error === "string" ? j.error : j.error.message || JSON.stringify(j.error)) : "";
+    if (error) {
+      st.textContent = `LM Studio returned an error: ${error} — check that the Base URL points at the OpenAI-compatible API (usually …/v1).`;
+      return;
+    }
+    const list = j && Array.isArray(j.data) ? j.data : [];
+    const n = list.length;
+    st.textContent = `OK — found ${n} model(s): ${list.map(m=>m.id).join(", ") || "none loaded"}`;
   } catch (e) {
     // Firefox reports fetch failures as "NetworkError when attempting to
     // fetch resource." — show the likely cause instead of the raw string.

@@ -28,14 +28,38 @@ var LMStudioShared = (() => {
     return /^https?:\/\/[^/\s]+(\/.*)?$/i.test((u || "").trim());
   }
 
+  // LM Studio's Developer tab shows the server root (http://localhost:1234),
+  // and 0.4.x also serves a native REST API there. But this add-on speaks the
+  // OpenAI-compatible API, which lives under /v1. Pasting the root used to
+  // produce a confusing "Connected, but no model is loaded" state because
+  // LM Studio answers an unknown path with HTTP 200 + an error body. Accept
+  // the root and point it at /v1; leave any explicit path untouched (a custom
+  // reverse-proxy prefix may not end in /v1).
+  function addOpenAiPath(base) {
+    try {
+      const u = new URL(base);
+      if (u.pathname === "" || u.pathname === "/") {
+        u.pathname = "/v1";
+        return u.toString().replace(/\/$/, "");
+      }
+      // LM Studio 0.4.x documents its native REST API at /api/v1. If that URL
+      // is pasted here, use the OpenAI-compatible /v1 instead — the model list
+      // shapes differ and /api/v1/chat is not the chat-completions endpoint.
+      if (/\/api\/v1$/.test(u.pathname)) {
+        u.pathname = u.pathname.replace(/\/api\/v1$/, "/v1");
+        return u.toString().replace(/\/$/, "");
+      }
+    } catch (_) {}
+    return base;
+  }
+
   // Returns { ok, base, error }. Never returns "" — falls back to default.
   function resolveBaseUrl(input) {
     const raw = (input || "").trim().replace(/\/+$/, "");
-    const base = raw || DEFAULTS.baseUrl;
-    if (!isValidHttpUrl(base)) {
+    if (!isValidHttpUrl(raw || DEFAULTS.baseUrl)) {
       return { ok: false, base: DEFAULTS.baseUrl, error: "Must start with http:// or https:// (e.g. http://localhost:1234/v1)" };
     }
-    return { ok: true, base, error: "" };
+    return { ok: true, base: addOpenAiPath(raw || DEFAULTS.baseUrl), error: "" };
   }
 
   // LM Studio's optional "Require Authentication" (Developer → Server

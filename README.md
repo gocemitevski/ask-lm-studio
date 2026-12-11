@@ -22,6 +22,7 @@ This fills the gap in Firefox's built-in [AI chatbot sidebar](https://support.mo
 2. Go to **Developer tab → Start Server**, port `1234`.
    - Enable `Serve on local network` if needed, and **Enable CORS** (required for `fetch` from Firefox).
    - Optional: enable **Require Authentication** and create a token via **Manage Tokens** — then paste that token into the extension's Options (API token). Without it the add-on can't talk to a server that requires auth.
+   - Use the **OpenAI-compatible** base URL (`http://localhost:1234/v1`). The add-on also accepts the server root (`http://localhost:1234`) or LM Studio's native `/api/v1` URL and corrects them to `/v1`.
 3. Load your model (or `lms load` on CLI).
 4. Verify: `curl http://localhost:1234/v1/models` should list your model (add `-H "Authorization: Bearer <your-token>"` if you enabled authentication).
 
@@ -91,6 +92,7 @@ talks straight to `localhost:1234` from its own sidebar entry.
 - **Can't reach LM Studio**: server not started? wrong port? Base URL ending in `/v1`? The sidebar shows a numbered checklist below the status bar.
 - **HTTP 401 / “asked for authentication”**: the server is reachable but has **Require Authentication** on. Paste the token you created in LM Studio (Developer → Server Settings → Manage Tokens) into Options → API token, or turn authentication off in LM Studio.
 - **CORS / empty response**: In LM Studio Server settings enable CORS, restart server.
+- **“Connected, but no model is loaded” even though one is**: check that the Base URL ends in `/v1` (e.g. `http://localhost:1234/v1`). LM Studio answers unknown paths such as `/models` with HTTP 200 and an `error` body, which older add-on versions misread as an empty model list. The add-on now appends `/v1` when you paste only the server root, shows LM Studio's error instead of “no model loaded”, and falls back to LM Studio's native `/api/v1/models` if the OpenAI-compatible list comes back empty.
 - **No model**: Load model in LM Studio first, then ··· → Reload LM Studio.
 - **Sidebar not showing**: Firefox 140+ required (the built-in data-collection consent the manifest uses needs it). View → Sidebar → Ask LM Studio. `browser.ml.chat` prefs are for native chatbot only, not needed for this extension.
 

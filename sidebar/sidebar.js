@@ -322,6 +322,42 @@ function normalizeTurnsForRequest(turns) {
 // kept so a transient offline blip doesn't reset the user's choice on reconnect.
 
 let fetchGeneration = 0;
+
+// LM Studio answers unknown endpoint paths with HTTP 200 and an error body
+// (e.g. GET /models → {"error":"Unexpected endpoint or method..."}). Treating
+// that as an empty model list is what made a Base URL missing /v1 look like
+// "no model loaded", so surface the server's own message instead.
+function lmStudioError(data) {
+  if (!data || !data.error) return "";
+  const e = data.error;
+  return typeof e === "string" ? e : e.message || JSON.stringify(e);
+}
+
+// If the OpenAI-compatible /v1/models list is empty, ask LM Studio's native
+// API which models are actually loaded. This keeps the add-on usable if an
+// LM Studio release regresses the OpenAI-compatible listing (the native
+// endpoint is what the app itself uses). Only models with a live instance are
+// returned, so the add-on never offers something a request cannot use.
+async function fetchNativeLoadedModels(base, apiToken) {
+  try {
+    const origin = new URL(base).origin;
+    const res = await fetch(`${origin}/api/v1/models`, { cache: "no-store", headers: authHeaders(apiToken) });
+    if (!res.ok) return [];
+    const data = await res.json();
+    const ids = [];
+    for (const model of Array.isArray(data.models) ? data.models : []) {
+      if (model.type && model.type !== "llm") continue;
+      for (const inst of Array.isArray(model.loaded_instances) ? model.loaded_instances : []) {
+        const id = inst.id || model.key;
+        if (id && !ids.includes(id)) ids.push(id);
+      }
+    }
+    return ids;
+  } catch (_) {
+    return [];
+  }
+}
+
 // Rebuild the model dropdown from [value, label] pairs; an empty value is a
 // placeholder option (keeps sendChat blocked because the value is falsy).
 function setModelOptions(entries, selected = "") {
@@ -383,7 +419,26 @@ async function fetchModels() {
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const data = await res.json();
     if (!isCurrent()) return;
-    const models = (data.data || []).map((m) => m.id).filter(Boolean);
+    const apiError = lmStudioError(data);
+    if (apiError) {
+      setModelOptions([["", "server error"]]);
+      setStatus(
+        "err",
+        "LM Studio returned an error for ",
+        { code: `${base}/models` },
+        `: ${apiError} — the Base URL must point at the OpenAI-compatible API (usually …/v1).`,
+        { help: false }
+      );
+      return;
+    }
+    let models = (data && Array.isArray(data.data) ? data.data : []).map((m) => m.id).filter(Boolean);
+    if (models.length === 0) {
+      // OpenAI-compatible listing came back empty. If the native API still
+      // reports loaded instances, use those instead of claiming no model is
+      // loaded.
+      models = await fetchNativeLoadedModels(base, settings.apiToken);
+      if (!isCurrent()) return;
+    }
     if (models.length === 0) {
       setModelOptions([["", "No model loaded — load one in LM Studio"]]);
       setStatus("warn", "Connected, but no model is loaded — load one, then ··· → Reload LM Studio.");
@@ -505,9 +560,11 @@ async function sendChat(userText, { revertOnRetryableFailure = false, suppressDr
       "system",
       label === "auth required"
         ? "LM Studio asked for authentication — check the API token in Options, or turn off “Require Authentication” in LM Studio, then ··· → Reload LM Studio."
-        : label === "offline"
-          ? "Can't reach LM Studio — start the server, then ··· → Reload LM Studio and resend."
-          : "No model selected — load one in LM Studio, then ··· → Reload LM Studio."
+        : label === "server error"
+          ? "LM Studio rejected the model list — check that the Base URL ends in /v1, then ··· → Reload LM Studio."
+          : label === "offline"
+            ? "Can't reach LM Studio — start the server, then ··· → Reload LM Studio and resend."
+            : "No model selected — load one in LM Studio, then ··· → Reload LM Studio."
     );
     return true; // retryable once a model is loaded and the sidebar reconnects
   }
