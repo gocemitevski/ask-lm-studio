@@ -24,9 +24,18 @@ let pageContextTabId = null; // tab the attached page was read from
 let pageContextUrl = ""; // URL the attached page was read from
 let aborter = null;
 let isStreaming = false;
+let sendPreflight = false; // guards the async loaded-state check before a send claims the UI
 let generationId = 0; // guards isStreaming against abort races
 let modelsReady = false;
 let queuedPrompts = []; // prompts arriving before modelsReady
+// Native /api/v1/models reports live instances, which is the only reliable
+// way to know what LM Studio has actually loaded. Unknown on older servers or
+// when the native endpoint is unavailable — then none of the loaded-state
+// warnings/guards below apply.
+let loadedModelsKnown = false;
+let loadedModelIds = new Set();
+let loadedStateAt = 0; // when the native snapshot was last applied
+let loadedStateSeq = 0; // invalidates overlapping snapshot requests
 
 // Context-menu prompts are queued by the background under one storage.session
 // key per prompt (PENDING_PREFIX + id) so the sidebar can claim exactly the
@@ -333,29 +342,168 @@ function lmStudioError(data) {
   return typeof e === "string" ? e : e.message || JSON.stringify(e);
 }
 
-// If the OpenAI-compatible /v1/models list is empty, ask LM Studio's native
-// API which models are actually loaded. This keeps the add-on usable if an
-// LM Studio release regresses the OpenAI-compatible listing (the native
-// endpoint is what the app itself uses). Only models with a live instance are
-// returned, so the add-on never offers something a request cannot use.
-async function fetchNativeLoadedModels(base, apiToken) {
+// Pull the message out of LM Studio's error body (or fall back to raw text).
+function parseLmStudioErrorText(text) {
+  const raw = String(text ?? "").trim();
+  if (!raw) return "";
+  try {
+    const data = JSON.parse(raw);
+    const e = data && data.error;
+    if (typeof e === "string") return e;
+    if (e && typeof e.message === "string") return e.message;
+  } catch (_) {}
+  return raw.slice(0, 500);
+}
+
+// Turn LM Studio's chat failures into guidance. Returns "" when the server's
+// message is already clear enough to show verbatim.
+function explainChatError(message) {
+  const m = String(message ?? "").trim();
+  if (!m) return "";
+  if (/No models loaded/i.test(m)) {
+    return "LM Studio has no model loaded. Load one in LM Studio, or enable Just-in-Time model loading (Developer → Server Settings), then ··· → Reload LM Studio.";
+  }
+  if (/Failed to load model/i.test(m)) {
+    return `LM Studio couldn't load the requested model: ${m}`;
+  }
+  if (/Model\b.*\bnot found|No matching loaded model found|Invalid model identifier/i.test(m)) {
+    return `LM Studio doesn't have that model loaded. Load it in LM Studio or enable Just-in-Time model loading, then ··· → Reload LM Studio.\n\n${m}`;
+  }
+  return "";
+}
+
+function chatErrorFromMessage(message, status) {
+  const detail = String(message ?? "").trim();
+  const err = new Error(detail || `HTTP ${status}`);
+  err.lmStudioMessage = explainChatError(detail) || (status >= 400 ? `HTTP ${status}${detail ? ` — ${detail}` : ""}` : detail);
+  err.noModel = /No models loaded/i.test(detail);
+  err.modelNotFound = /Model\b.*\bnot found|No matching loaded model found|Invalid model identifier/i.test(detail);
+  return err;
+}
+
+// Ask LM Studio's native API which models are actually loaded. This is what
+// the app itself uses, and it is the only reliable loaded-state signal: the
+// OpenAI-compatible list may contain downloaded models when JIT is enabled,
+// and an empty list alone cannot distinguish "nothing loaded" from "JIT off".
+// Returns { known, ids }; known is false when the endpoint is unavailable, so
+// callers leave existing behavior untouched.
+async function fetchNativeModelState(base, apiToken) {
   try {
     const origin = new URL(base).origin;
-    const res = await fetch(`${origin}/api/v1/models`, { cache: "no-store", headers: authHeaders(apiToken) });
-    if (!res.ok) return [];
+    const res = await fetch(`${origin}/api/v1/models`, {
+      cache: "no-store",
+      headers: authHeaders(apiToken),
+      signal: AbortSignal.timeout(3000),
+    });
+    if (!res.ok) return { known: false, ids: [] };
     const data = await res.json();
+    if (!data || !Array.isArray(data.models)) return { known: false, ids: [] };
     const ids = [];
-    for (const model of Array.isArray(data.models) ? data.models : []) {
+    for (const model of data.models) {
+      // Only LLMs can answer chat/completions; ignore embedding/decision models.
       if (model.type && model.type !== "llm") continue;
       for (const inst of Array.isArray(model.loaded_instances) ? model.loaded_instances : []) {
         const id = inst.id || model.key;
         if (id && !ids.includes(id)) ids.push(id);
       }
     }
-    return ids;
+    return { known: true, ids };
   } catch (_) {
-    return [];
+    return { known: false, ids: [] };
   }
+}
+
+function isLoadedModel(id) {
+  return !loadedModelsKnown || !id || loadedModelIds.has(id);
+}
+
+function resetLoadedModelState() {
+  loadedModelsKnown = false;
+  loadedModelIds = new Set();
+  loadedStateAt = 0;
+}
+
+function beginLoadedStateRequest() {
+  return ++loadedStateSeq;
+}
+
+// Keep option labels consistent when a refresh learns that a model was
+// unloaded (or loaded) outside the sidebar.
+function syncLoadedModelLabels() {
+  for (const option of modelSelect.options) {
+    if (!option.value) continue;
+    option.textContent = loadedModelsKnown && loadedModelIds.has(option.value)
+      ? `${option.value} (loaded)`
+      : option.value;
+  }
+}
+
+function applyLoadedModelState(state, seq) {
+  if (seq !== loadedStateSeq) return false;
+  loadedModelsKnown = state.known;
+  loadedModelIds = new Set(state.ids);
+  loadedStateAt = state.known ? Date.now() : 0;
+  syncLoadedModelLabels();
+  return state.known;
+}
+
+// Refresh the native loaded-state snapshot. Best effort: failures leave the
+// state unknown, which disables the loaded-state warnings/guard rather than
+// acting on a stale snapshot.
+async function refreshLoadedModelState() {
+  const seq = beginLoadedStateRequest();
+  const resolved = resolveBaseUrl(settings.baseUrl);
+  if (!resolved.ok) {
+    applyLoadedModelState({ known: false, ids: [] }, seq);
+    return false;
+  }
+  return applyLoadedModelState(await fetchNativeModelState(resolved.base, settings.apiToken), seq);
+}
+
+// The snapshot is cheap but not free. Reuse very recent state (e.g. from the
+// model-change handler) and refresh before blocking/sending only when it may
+// have gone stale.
+async function ensureLoadedModelStateFresh() {
+  if (!loadedModelsKnown) return;
+  if (Date.now() - loadedStateAt <= 1000) return;
+  await refreshLoadedModelState();
+}
+
+// LM Studio bug: when exactly one model instance is loaded, the OpenAI server
+// ignores the request's "model" field and silently answers with that loaded
+// model. Detect the situation so sendChat can block rather than return an
+// answer from the wrong model. With zero loaded models, JIT still works; with
+// multiple loaded models, LM Studio validates the requested model normally.
+function isWrongModelSelection() {
+  return (
+    loadedModelsKnown &&
+    loadedModelIds.size === 1 &&
+    !!modelSelect.value &&
+    !loadedModelIds.has(modelSelect.value)
+  );
+}
+
+function wrongModelMessage() {
+  const loaded = [...loadedModelIds][0] || "another model";
+  return `LM Studio has “${loaded}” loaded and ignores the requested model in this state. Load “${modelSelect.value}” in LM Studio (or enable Just-in-Time model loading), then ··· → Reload LM Studio.`;
+}
+
+function markModelLoaded(id) {
+  if (!loadedModelsKnown || !id) return;
+  loadedModelIds.add(id);
+  syncLoadedModelLabels();
+}
+
+// Safety net for LM Studio's single-loaded-model behavior: the response tells
+// us which model actually generated it. If it differs from the selection,
+// surface that instead of letting the user believe the switch worked.
+function warnModelMismatch(requested, actual) {
+  if (!actual || !requested || actual === requested) return;
+  markModelLoaded(actual);
+  addMsg(
+    "system",
+    `LM Studio answered with “${actual}” instead of “${requested}”. The model selection did not take effect. Check which model is loaded in LM Studio (or enable Just-in-Time model loading), then ··· → Reload LM Studio.`
+  );
 }
 
 // Rebuild the model dropdown from [value, label] pairs; an empty value is a
@@ -373,6 +521,10 @@ function setModelOptions(entries, selected = "") {
 async function fetchModels() {
   const myGeneration = ++fetchGeneration;
   modelsReady = false;
+  // A reload invalidates the previous loaded-state snapshot until the native
+  // endpoint answers again; do not run old warnings/guards against new models.
+  const loadedSeq = beginLoadedStateRequest();
+  resetLoadedModelState();
   // Only the latest run may declare "ready" or touch the UI: a superseded run
   // finishing late must not mark a half-rebuilt dropdown as usable, overwrite
   // the newer model list/status, or flush queued prompts against it.
@@ -432,33 +584,53 @@ async function fetchModels() {
       return;
     }
     let models = (data && Array.isArray(data.data) ? data.data : []).map((m) => m.id).filter(Boolean);
-    if (models.length === 0) {
+    // Fresh loaded-state snapshot. Best effort: an older LM Studio without
+    // /api/v1/models leaves it unknown, and nothing below changes behavior.
+    const nativeState = await fetchNativeModelState(base, settings.apiToken);
+    if (!isCurrent()) return;
+    // A newer refresh may have won the race; keep its state, but still finish
+    // building this model list rather than leaving modelsReady with stale UI.
+    if (loadedSeq === loadedStateSeq) applyLoadedModelState(nativeState, loadedSeq);
+    if (models.length === 0 && nativeState.known) {
       // OpenAI-compatible listing came back empty. If the native API still
       // reports loaded instances, use those instead of claiming no model is
       // loaded.
-      models = await fetchNativeLoadedModels(base, settings.apiToken);
-      if (!isCurrent()) return;
+      models = nativeState.ids;
     }
     if (models.length === 0) {
       setModelOptions([["", "No model loaded — load one in LM Studio"]]);
-      setStatus("warn", "Connected, but no model is loaded — load one, then ··· → Reload LM Studio.");
+      setStatus("warn", "Connected, but no model is loaded — load one in LM Studio or enable Just-in-Time model loading, then ··· → Reload LM Studio.");
       return;
     }
+    // Prefer a loaded model when bootstrapping or when the saved choice is no
+    // longer listed: with JIT enabled /v1/models can contain downloaded but
+    // unloaded models, and models[0] may not be the one LM Studio has loaded.
+    const defaultModel =
+      (loadedModelsKnown && models.find((id) => loadedModelIds.has(id))) || models[0];
     // keep saved model if present
     const keepSaved = settings.model && models.includes(settings.model);
     setModelOptions(
-      models.map((id) => [id, id]),
-      keepSaved ? settings.model : models[0]
+      models.map((id) => [id, loadedModelsKnown && loadedModelIds.has(id) ? `${id} (loaded)` : id]),
+      keepSaved ? settings.model : defaultModel
     );
     if (!keepSaved && !settings.model) {
       // First run only: bootstrap a preference. Never overwrite a saved
       // choice with whatever happens to be loaded right now — the user's
       // model may simply not be loaded in LM Studio this session (see NOTE).
-      settings.model = models[0];
+      settings.model = defaultModel;
       await browser.storage.local.set({ model: settings.model });
       if (!isCurrent()) return;
     }
-    setStatus("ok", "Connected to LM Studio — ", { code: modelSelect.value });
+    if (isLoadedModel(modelSelect.value)) {
+      setStatus("ok", "Connected to LM Studio — ", { code: modelSelect.value });
+    } else {
+      setStatus(
+        "warn",
+        "Connected — ",
+        { code: modelSelect.value },
+        " is not loaded in LM Studio. Load it there, or enable Just-in-Time model loading."
+      );
+    }
   } catch (e) {
     if (!isCurrent()) return;
     console.warn("LM Studio fetchModels failed", e);
@@ -479,6 +651,7 @@ function setStreaming(on) {
 }
 
 const MAX_QUEUED_PROMPTS = 5;
+const SEND_BUSY = "send-busy"; // another send is finishing its preflight check
 
 function queuePrompt(text) {
   queuedPrompts.push(text);
@@ -497,12 +670,13 @@ async function flushQueuedPrompts() {
     if (epoch !== conversationEpoch) return; // New chat: drop the rest
     if (!p) continue;
     // Sendable check mirrors sendChat's guards — calling it while offline /
-    // no-model / auth-required would only emit a misleading system message
-    // and drop the text.
+    // no-model / auth-required / a wrong single-loaded-model selection would
+    // only emit a misleading system message and drop the text.
     // The fetch pipeline requests the drain once after this loop; suppressing
     // per-message requests keeps a drain from interleaving with the queue.
-    if (resolveBaseUrl(settings.baseUrl).ok && modelSelect.value) {
-      await sendChat(p, { suppressDrainRequest: true });
+    if (canSendNow()) {
+      const result = await sendChat(p, { suppressDrainRequest: true });
+      if (result === SEND_BUSY) unsent.push(p);
     } else {
       unsent.push(p);
     }
@@ -567,6 +741,24 @@ async function sendChat(userText, { revertOnRetryableFailure = false, suppressDr
             : "No model selected — load one in LM Studio, then ··· → Reload LM Studio."
     );
     return true; // retryable once a model is loaded and the sidebar reconnects
+  }
+  // With exactly one model loaded LM Studio ignores the request's model field
+  // and silently uses that model (known LM Studio bug). Refresh the native
+  // snapshot first so a model changed/unloaded in LM Studio since the last
+  // sidebar refresh cannot make this decision stale, then block if needed.
+  // The refresh is async and happens before isStreaming/aborter are claimed;
+  // guard it so a fast second submit cannot start a concurrent send.
+  if (sendPreflight) return SEND_BUSY;
+  sendPreflight = true;
+  try {
+    await ensureLoadedModelStateFresh();
+  } finally {
+    sendPreflight = false;
+  }
+  if (isWrongModelSelection()) {
+    addMsg("system", wrongModelMessage());
+    setStatus("warn", "Selected model isn’t loaded in LM Studio — load it or enable Just-in-Time model loading.");
+    return true; // retryable once the selected model is loaded
   }
 
   const fullMessages = [];
@@ -643,14 +835,15 @@ async function sendChat(userText, { revertOnRetryableFailure = false, suppressDr
     }
     if (!res.ok) {
       const t = await res.text().catch(() => "");
-      throw new Error(`HTTP ${res.status} ${t.slice(0, 300)}`);
+      throw chatErrorFromMessage(parseLmStudioErrorText(t), res.status);
     }
 
     if (!body.stream || !res.body) {
       const data = await res.json();
       if (data.error) {
         // LM Studio can return 200 with an error object instead of choices.
-        throw new Error(typeof data.error === "string" ? data.error : data.error.message || JSON.stringify(data.error));
+        const message = typeof data.error === "string" ? data.error : data.error.message || JSON.stringify(data.error);
+        throw chatErrorFromMessage(message, 200);
       }
       const text = data.choices?.[0]?.message?.content || "(empty response)";
       if (!isMine()) {
@@ -662,6 +855,13 @@ async function sendChat(userText, { revertOnRetryableFailure = false, suppressDr
       updateBubble(assistantNode, text);
       messages.push({ role: "assistant", content: text });
       trimHistory();
+      const completed = Array.isArray(data.choices) && data.choices.length > 0;
+      if (completed) {
+        const actualModel = typeof data.model === "string" ? data.model : "";
+        markModelLoaded(actualModel || model);
+        warnModelMismatch(model, actualModel);
+        if (isLoadedModel(modelSelect.value)) setStatus("ok", "Connected to LM Studio — ", { code: modelSelect.value });
+      }
       return;
     }
 
@@ -674,6 +874,8 @@ async function sendChat(userText, { revertOnRetryableFailure = false, suppressDr
     let eventLines = [];
     let doneStreaming = false;
     let streamError = "";
+    let responseModel = "";
+    let sawModelChunk = false;
     updateBubble(assistantNode, "");
 
     const handlePayload = (payload) => {
@@ -694,6 +896,8 @@ async function sendChat(userText, { revertOnRetryableFailure = false, suppressDr
           streamError = typeof j.error === "string" ? j.error : j.error.message || JSON.stringify(j.error);
           return;
         }
+        if (Array.isArray(j.choices) && j.choices.length > 0) sawModelChunk = true;
+        if (!responseModel && typeof j.model === "string") responseModel = j.model;
         const delta = j.choices?.[0]?.delta?.content ?? j.choices?.[0]?.message?.content ?? "";
         if (delta) {
           acc += delta;
@@ -750,11 +954,17 @@ async function sendChat(userText, { revertOnRetryableFailure = false, suppressDr
     const finalText =
       acc ||
       (streamError
-        ? `LM Studio error: ${streamError}`
+        ? explainChatError(streamError) || `LM Studio error: ${streamError}`
         : "(empty response — is a model loaded in LM Studio?)");
     updateBubble(assistantNode, finalText);
     messages.push({ role: "assistant", content: finalText });
     trimHistory();
+    const completed = !streamError && sawModelChunk;
+    if (completed) {
+      markModelLoaded(responseModel || model);
+      warnModelMismatch(model, responseModel);
+      if (isLoadedModel(modelSelect.value)) setStatus("ok", "Connected to LM Studio — ", { code: modelSelect.value });
+    }
   } catch (e) {
     if (e.name === "AbortError") {
       // Intentionally keep the optimistic user message: user stopped the
@@ -787,14 +997,15 @@ async function sendChat(userText, { revertOnRetryableFailure = false, suppressDr
     if (assistantNode.isConnected) {
       updateBubble(
         assistantNode,
-        unreachable ? "Couldn't reach LM Studio — see the steps above." : `Error: ${e.message}`
+        unreachable ? "Couldn't reach LM Studio — see the steps above." : `Error: ${e.lmStudioMessage || e.message}`
       );
     }
     if (!isMine()) return false; // superseded: don't overwrite the global status
-    // A connection/auth failure before any output is retryable: the caller can
-    // re-queue the context-menu request. Remove this turn from history first so
-    // the retry doesn't duplicate it (the visible user bubble stays).
-    const retryable = !partial.trim() && (unreachable || !!e.authRequired);
+    // A connection/auth/model failure before any output is retryable: the
+    // caller can re-queue the context-menu request. Remove this turn from
+    // history first so the retry doesn't duplicate it (the visible user bubble
+    // stays).
+    const retryable = !partial.trim() && (unreachable || !!e.authRequired || !!e.noModel || !!e.modelNotFound);
     if (retryable && revertOnRetryableFailure) {
       const last = messages[messages.length - 1];
       if (last && last.role === "user") messages.pop();
@@ -805,7 +1016,11 @@ async function sendChat(userText, { revertOnRetryableFailure = false, suppressDr
         ? e.message
         : unreachable
           ? "Couldn't reach LM Studio — see the steps below."
-          : "Request failed — see the steps below.",
+          : e.noModel
+            ? "No model loaded in LM Studio — load one or enable Just-in-Time model loading."
+            : e.modelNotFound
+              ? "Selected model isn't loaded in LM Studio — load it or enable Just-in-Time model loading."
+              : "Request failed — see the steps below.",
       // The server/CORS checklist doesn't help with an auth problem.
       { help: !e.authRequired }
     );
@@ -814,6 +1029,10 @@ async function sendChat(userText, { revertOnRetryableFailure = false, suppressDr
     // Avoid clobbering a newer generation started while we were awaiting.
     if (isMine()) {
       setStreaming(false);
+      // Reconcile loaded state after the turn (including failed/aborted turns):
+      // the server may have JIT-loaded a model, or auto-evicted/TTL-unloaded
+      // another one. This keeps the next guard/labels from using stale data.
+      if (loadedModelsKnown) await refreshLoadedModelState();
       // A reconnect drain was requested while this response was streaming;
       // now that the stream is done, deliver the held prompts. The flush loop
       // suppresses this so the fetch pipeline can drain once, after the loop.
@@ -1157,8 +1376,19 @@ document.querySelectorAll("#prompts-row button").forEach((b) => {
 modelSelect.addEventListener("change", async () => {
   await browser.storage.local.set({ model: modelSelect.value });
   settings.model = modelSelect.value;
-  if (modelSelect.value) {
+  if (!modelSelect.value) return;
+  // A model can be loaded/unloaded in LM Studio while the sidebar is open;
+  // refresh before declaring the selection usable.
+  if (loadedModelsKnown) await refreshLoadedModelState();
+  if (isLoadedModel(modelSelect.value)) {
     setStatus("ok", "Connected — ", { code: modelSelect.value });
+  } else {
+    setStatus(
+      "warn",
+      "Selected — ",
+      { code: modelSelect.value },
+      " is not loaded in LM Studio. Load it there, or enable Just-in-Time model loading."
+    );
   }
 });
 
@@ -1244,7 +1474,9 @@ function canSendNow() {
   // modelsReady too: during a reload the dropdown still holds the previous
   // model, but sendChat would only queue (and, if the reload fails, restore a
   // wrapped prompt to the composer). Holding instead keeps the payload intact.
-  return modelsReady && resolveBaseUrl(settings.baseUrl).ok && !!modelSelect.value;
+  // A wrong single-loaded-model selection is also held: sending would silently
+  // answer from the model LM Studio already has loaded.
+  return modelsReady && resolveBaseUrl(settings.baseUrl).ok && !!modelSelect.value && !isWrongModelSelection();
 }
 
 // Deliver held prompts after a reconnect, but never interrupt a response that
@@ -1301,6 +1533,10 @@ async function holdPrompt(item) {
 async function holdForLater(item) {
   const state = await holdPrompt(item);
   if (state === "canceled") return; // New chat already discarded this request
+  if (isWrongModelSelection()) {
+    addMsg("system", wrongModelMessage());
+    return;
+  }
   addMsg(
     "system",
     state === "queued"
@@ -1430,6 +1666,10 @@ function drainPendingPrompts() {
 // string or a {mode, text} payload. Used by the live onMessage listener and
 // by drainPendingPrompts, so the rules live in exactly one place.
 async function dispatchAskItem(item) {
+  // Context-menu prompts wait in storage, so the sidebar may have been idle
+  // while models changed in LM Studio. Refresh before canSendNow()/
+  // isWrongModelSelection() decide whether the prompt can be delivered.
+  if (loadedModelsKnown) await refreshLoadedModelState();
   if (typeof item === "string") {
     if (!item.trim()) return;
     if (!canSendNow()) return holdForLater(item);

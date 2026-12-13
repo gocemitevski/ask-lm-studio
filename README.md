@@ -93,7 +93,8 @@ talks straight to `localhost:1234` from its own sidebar entry.
 - **HTTP 401 / “asked for authentication”**: the server is reachable but has **Require Authentication** on. Paste the token you created in LM Studio (Developer → Server Settings → Manage Tokens) into Options → API token, or turn authentication off in LM Studio.
 - **CORS / empty response**: In LM Studio Server settings enable CORS, restart server.
 - **“Connected, but no model is loaded” even though one is**: check that the Base URL ends in `/v1` (e.g. `http://localhost:1234/v1`). LM Studio answers unknown paths such as `/models` with HTTP 200 and an `error` body, which older add-on versions misread as an empty model list. The add-on now appends `/v1` when you paste only the server root, shows LM Studio's error instead of “no model loaded”, and falls back to LM Studio's native `/api/v1/models` if the OpenAI-compatible list comes back empty.
-- **No model**: Load model in LM Studio first, then ··· → Reload LM Studio.
+- **No model**: Load model in LM Studio first, then ··· → Reload LM Studio. Alternatively enable **Just-in-Time model loading** in LM Studio (Developer → Server Settings); the add-on can then use downloaded models without preloading them.
+- **Changing the model doesn't change LM Studio**: the dropdown selects the model for the next request; it doesn't load models by itself. LM Studio must have that model loaded, or Just-in-Time loading enabled. When exactly one model is loaded, LM Studio's OpenAI-compatible server can ignore the requested model and silently answer with the loaded one — the add-on now warns, labels loaded models, and blocks that case instead of showing an answer from the wrong model.
 - **Sidebar not showing**: Firefox 140+ required (the built-in data-collection consent the manifest uses needs it). View → Sidebar → Ask LM Studio. `browser.ml.chat` prefs are for native chatbot only, not needed for this extension.
 
 ## Files
