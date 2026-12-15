@@ -36,6 +36,10 @@ let loadedModelsKnown = false;
 let loadedModelIds = new Set();
 let loadedStateAt = 0; // when the native snapshot was last applied
 let loadedStateSeq = 0; // invalidates overlapping snapshot requests
+// Model IDs from the last successful OpenAI-compatible /v1/models response.
+// Used to detect aggregating routers/proxies (e.g. NVIDIA PAIR) whose native
+// /api/v1/models endpoint only describes a single upstream node.
+let advertisedModelIds = new Set();
 
 // Context-menu prompts are queued by the background under one storage.session
 // key per prompt (PENDING_PREFIX + id) so the sidebar can claim exactly the
@@ -385,9 +389,11 @@ function chatErrorFromMessage(message, status) {
 // the app itself uses, and it is the only reliable loaded-state signal: the
 // OpenAI-compatible list may contain downloaded models when JIT is enabled,
 // and an empty list alone cannot distinguish "nothing loaded" from "JIT off".
-// Returns { known, ids }; known is false when the endpoint is unavailable, so
-// callers leave existing behavior untouched.
+// Returns { known, ids, catalog }; known is false when the endpoint is
+// unavailable, so callers leave existing behavior untouched. `catalog` is every
+// model identifier the native endpoint knows about, including unloaded ones.
 async function fetchNativeModelState(base, apiToken) {
+  const unknown = { known: false, ids: [], catalog: new Set() };
   try {
     const origin = new URL(base).origin;
     const res = await fetch(`${origin}/api/v1/models`, {
@@ -395,22 +401,51 @@ async function fetchNativeModelState(base, apiToken) {
       headers: authHeaders(apiToken),
       signal: AbortSignal.timeout(3000),
     });
-    if (!res.ok) return { known: false, ids: [] };
+    if (!res.ok) return unknown;
     const data = await res.json();
-    if (!data || !Array.isArray(data.models)) return { known: false, ids: [] };
+    if (!data || !Array.isArray(data.models)) return unknown;
     const ids = [];
+    // Every identifier this native endpoint knows about, including unloaded
+    // models and non-LLM entries. Compared against /v1/models to avoid trusting
+    // one node's snapshot on an aggregating router.
+    const catalog = new Set();
     for (const model of data.models) {
+      if (!model || typeof model !== "object") continue;
+      if (typeof model.key === "string" && model.key) catalog.add(model.key);
+      if (typeof model.id === "string" && model.id) catalog.add(model.id);
+      const instances = Array.isArray(model.loaded_instances) ? model.loaded_instances : [];
+      for (const inst of instances) {
+        if (inst && typeof inst.id === "string" && inst.id) catalog.add(inst.id);
+      }
       // Only LLMs can answer chat/completions; ignore embedding/decision models.
       if (model.type && model.type !== "llm") continue;
-      for (const inst of Array.isArray(model.loaded_instances) ? model.loaded_instances : []) {
+      for (const inst of instances) {
         const id = inst.id || model.key;
         if (id && !ids.includes(id)) ids.push(id);
       }
     }
-    return { known: true, ids };
+    return { known: true, ids, catalog };
   } catch (_) {
-    return { known: false, ids: [] };
+    return unknown;
   }
+}
+
+// The native endpoint is only authoritative when it describes the same model
+// set the OpenAI-compatible endpoint advertises. A router/proxy can merge
+// /v1/models across several LM Studio nodes while forwarding /api/v1/models to
+// just one of them; treating that one node's loaded instances as global would
+// label or even block models that another node can serve.
+function reconcileNativeState(state, advertised = advertisedModelIds) {
+  if (!state.known) return state;
+  if (advertised && advertised.size > 0) {
+    const catalog = state.catalog || new Set();
+    for (const id of advertised) {
+      if (!state.ids.includes(id) && !catalog.has(id)) {
+        return { known: false, ids: [], catalog: new Set() };
+      }
+    }
+  }
+  return state;
 }
 
 function isLoadedModel(id) {
@@ -457,7 +492,8 @@ async function refreshLoadedModelState() {
     applyLoadedModelState({ known: false, ids: [] }, seq);
     return false;
   }
-  return applyLoadedModelState(await fetchNativeModelState(resolved.base, settings.apiToken), seq);
+  const state = await fetchNativeModelState(resolved.base, settings.apiToken);
+  return applyLoadedModelState(reconcileNativeState(state), seq);
 }
 
 // The snapshot is cheap but not free. Reuse very recent state (e.g. from the
@@ -525,6 +561,7 @@ async function fetchModels() {
   // endpoint answers again; do not run old warnings/guards against new models.
   const loadedSeq = beginLoadedStateRequest();
   resetLoadedModelState();
+  advertisedModelIds = new Set();
   // Only the latest run may declare "ready" or touch the UI: a superseded run
   // finishing late must not mark a half-rebuilt dropdown as usable, overwrite
   // the newer model list/status, or flush queued prompts against it.
@@ -584,18 +621,21 @@ async function fetchModels() {
       return;
     }
     let models = (data && Array.isArray(data.data) ? data.data : []).map((m) => m.id).filter(Boolean);
+    advertisedModelIds = new Set(models);
     // Fresh loaded-state snapshot. Best effort: an older LM Studio without
     // /api/v1/models leaves it unknown, and nothing below changes behavior.
     const nativeState = await fetchNativeModelState(base, settings.apiToken);
     if (!isCurrent()) return;
+    const authoritativeState = reconcileNativeState(nativeState, advertisedModelIds);
     // A newer refresh may have won the race; keep its state, but still finish
     // building this model list rather than leaving modelsReady with stale UI.
-    if (loadedSeq === loadedStateSeq) applyLoadedModelState(nativeState, loadedSeq);
-    if (models.length === 0 && nativeState.known) {
+    if (loadedSeq === loadedStateSeq) applyLoadedModelState(authoritativeState, loadedSeq);
+    if (models.length === 0 && authoritativeState.known) {
       // OpenAI-compatible listing came back empty. If the native API still
       // reports loaded instances, use those instead of claiming no model is
       // loaded.
-      models = nativeState.ids;
+      models = authoritativeState.ids;
+      advertisedModelIds = new Set(models);
     }
     if (models.length === 0) {
       setModelOptions([["", "No model loaded — load one in LM Studio"]]);
